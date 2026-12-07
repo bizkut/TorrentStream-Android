@@ -44,7 +44,8 @@ class TorrentInputStream extends FilterInputStream implements AlertListener {
                     return true;
                 }
 
-                wait();
+                // woken by piece alerts, and checking every second in case an alert was dropped
+                wait(1000);
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
             }
@@ -117,6 +118,7 @@ class TorrentInputStream extends FilterInputStream implements AlertListener {
     public int[] types() {
         return new int[]{
                 AlertType.PIECE_FINISHED.swig(),
+                AlertType.TORRENT_CHECKED.swig(),
         };
     }
 
@@ -124,6 +126,8 @@ class TorrentInputStream extends FilterInputStream implements AlertListener {
     public void alert(Alert<?> alert) {
         switch (alert.type()) {
             case PIECE_FINISHED:
+            // pieces found on disk count as downloaded too
+            case TORRENT_CHECKED:
                 pieceFinished();
                 break;
             default:

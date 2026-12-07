@@ -71,6 +71,8 @@ public class Torrent implements AlertListener {
     private final TorrentHandle torrentHandle;
     private final TorrentListener listener;
     private final Long prepareSize;
+    // when the torrent was added, to log how long checking data kept on disk took
+    private final long addedAt = System.currentTimeMillis();
 
     /**
      * The constructor for a new Torrent
@@ -315,10 +317,7 @@ public class Torrent implements AlertListener {
         preparePieces = indices;
 
         hasPieces = new Boolean[lastPieceIndex - firstPieceIndex + 1];
-        // pieces already on disk, e.g. from an earlier stream of this torrent, finish without an alert
-        for (int i = 0; i < hasPieces.length; i++) {
-            hasPieces[i] = torrentHandle.havePiece(firstPieceIndex + i);
-        }
+        Arrays.fill(hasPieces, false);
 
         TorrentInfo torrentInfo = torrentHandle.torrentFile();
         TorrentStatus status = torrentHandle.status();
@@ -332,6 +331,40 @@ public class Torrent implements AlertListener {
         torrentHandle.resume();
 
         listener.onStreamStarted(this);
+
+        // data kept from an earlier stream may already be checked
+        syncPiecesOnDisk();
+    }
+
+    /**
+     * Pieces libtorrent finds on disk (data kept from an earlier stream) finish without a piece alert: mark them as
+     * downloaded, and the stream as ready when they were all it was preparing.
+     */
+    private void syncPiecesOnDisk() {
+        if (hasPieces == null) {
+            return;
+        }
+        for (int i = 0; i < hasPieces.length; i++) {
+            if (!hasPieces[i] && torrentHandle.havePiece(firstPieceIndex + i)) {
+                hasPieces[i] = true;
+                preparePieces.remove(Integer.valueOf(firstPieceIndex + i));
+            }
+        }
+        if (state == State.STARTING && preparePieces.isEmpty()) {
+            streamReady();
+        }
+    }
+
+    private void torrentChecked() {
+        int onDisk = 0;
+        for (int i = firstPieceIndex; i <= lastPieceIndex; i++) {
+            if (torrentHandle.havePiece(i)) {
+                onDisk++;
+            }
+        }
+        Log.i("Torrent", "Checked in " + (System.currentTimeMillis() - addedAt) + " ms, " + onDisk + " of "
+                + (lastPieceIndex - firstPieceIndex + 1) + " pieces of the video already on disk");
+        syncPiecesOnDisk();
     }
 
     /**
@@ -345,7 +378,12 @@ public class Torrent implements AlertListener {
             return false;
         }
 
-        return hasPieces[pieceIndexOf(bytes)];
+        int pieceIndex = pieceIndexOf(bytes);
+        // libtorrent drops alerts when its queue fills up (fast downloads), so ask it about a piece not seen finishing
+        if (!hasPieces[pieceIndex] && torrentHandle.havePiece(firstPieceIndex + pieceIndex)) {
+            hasPieces[pieceIndex] = true;
+        }
+        return hasPieces[pieceIndex];
     }
 
     /**
@@ -515,16 +553,20 @@ public class Torrent implements AlertListener {
             }
 
             if (preparePieces.size() == 0) {
-                startSequentialMode();
-
-                prepareProgress = 100d;
-                sendStreamProgress();
-                state = State.STREAMING;
-
-                if (listener != null) {
-                    listener.onStreamReady(this);
-                }
+                streamReady();
             }
+        }
+    }
+
+    private void streamReady() {
+        startSequentialMode();
+
+        prepareProgress = 100d;
+        sendStreamProgress();
+        state = State.STREAMING;
+
+        if (listener != null) {
+            listener.onStreamReady(this);
         }
     }
 
@@ -554,7 +596,8 @@ public class Torrent implements AlertListener {
     public int[] types() {
         return new int[]{
                 AlertType.PIECE_FINISHED.swig(),
-                AlertType.BLOCK_FINISHED.swig()
+                AlertType.BLOCK_FINISHED.swig(),
+                AlertType.TORRENT_CHECKED.swig()
         };
     }
 
@@ -566,6 +609,9 @@ public class Torrent implements AlertListener {
                 break;
             case BLOCK_FINISHED:
                 blockFinished((BlockFinishedAlert) alert);
+                break;
+            case TORRENT_CHECKED:
+                torrentChecked();
                 break;
             default:
                 break;
