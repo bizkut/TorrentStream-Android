@@ -55,6 +55,8 @@ import java.util.concurrent.CountDownLatch;
 public final class TorrentStream {
 
     private static final String LIBTORRENT_THREAD_NAME = "TORRENTSTREAM_LIBTORRENT", STREAMING_THREAD_NAME = "TORRENTSTREAMER_STREAMING";
+    // libtorrent's own default
+    private static final String DEFAULT_LISTEN_INTERFACES = "0.0.0.0:6881,[::]:6881";
     private static TorrentStream sThis;
 
     private CountDownLatch initialisingLatch;
@@ -433,10 +435,11 @@ public final class TorrentStream {
             .uploadRateLimit(torrentOptions.maxUploadSpeed)
             .activeDhtLimit(torrentOptions.maxDht);
 
-        if (torrentOptions.listeningPort != -1) {
-            String ifStr = String.format(Locale.ENGLISH, "%s:%d", "0.0.0.0", torrentOptions.listeningPort);
-            settingsPack.setString(settings_pack.string_types.listen_interfaces.swigValue(), ifStr);
-        }
+        // always set, so going back to the default on a running session drops an earlier port
+        String listenInterfaces = torrentOptions.listeningPort != -1
+            ? String.format(Locale.ENGLISH, "0.0.0.0:%1$d,[::]:%1$d", torrentOptions.listeningPort)
+            : DEFAULT_LISTEN_INTERFACES;
+        settingsPack.setString(settings_pack.string_types.listen_interfaces.swigValue(), listenInterfaces);
 
         if (torrentOptions.proxyHost != null) {
             settingsPack.setString(settings_pack.string_types.proxy_hostname.swigValue(), torrentOptions.proxyHost);
