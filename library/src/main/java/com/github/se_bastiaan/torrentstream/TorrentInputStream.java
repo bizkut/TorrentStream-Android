@@ -12,6 +12,8 @@ class TorrentInputStream extends FilterInputStream implements AlertListener {
     private Torrent torrent;
     private boolean stopped;
     private long location;
+    // the piece the reader was last in, so the pieces after it are prioritised once per piece
+    private int lastPiece = -1;
 
     TorrentInputStream(Torrent torrent, InputStream inputStream) {
         super(inputStream);
@@ -30,6 +32,12 @@ class TorrentInputStream extends FilterInputStream implements AlertListener {
     }
 
     private synchronized boolean waitForPiece(long offset) {
+        int piece = torrent.pieceIndexOf(offset);
+        if (piece != lastPiece) {
+            lastPiece = piece;
+            torrent.prioritizeFrom(offset);
+        }
+
         while (!Thread.currentThread().isInterrupted() && !stopped) {
             try {
                 if (torrent.hasBytes(offset)) {
@@ -58,17 +66,25 @@ class TorrentInputStream extends FilterInputStream implements AlertListener {
 
     @Override
     public synchronized int read(byte[] buffer, int offset, int length) throws IOException {
+        if (length <= 0) {
+            return super.read(buffer, offset, length);
+        }
         int pieceLength = torrent.getTorrentHandle().torrentFile().pieceLength();
 
-        for (int i = 0; i < length; i += pieceLength) {
-            if (!waitForPiece(location + i)) {
+        // every piece the read spans, including the one holding its last byte
+        long end = location + length - 1;
+        for (long position = location; ; position += pieceLength) {
+            if (!waitForPiece(Math.min(position, end))) {
                 return -1;
             }
+            if (position >= end) break;
         }
 
-        location += length;
-
-        return super.read(buffer, offset, length);
+        int read = super.read(buffer, offset, length);
+        if (read > 0) {
+            location += read;
+        }
+        return read;
     }
 
     @Override
@@ -83,8 +99,9 @@ class TorrentInputStream extends FilterInputStream implements AlertListener {
 
     @Override
     public synchronized long skip(long n) throws IOException {
-        location += n;
-        return super.skip(n);
+        long skipped = super.skip(n);
+        location += skipped;
+        return skipped;
     }
 
     @Override

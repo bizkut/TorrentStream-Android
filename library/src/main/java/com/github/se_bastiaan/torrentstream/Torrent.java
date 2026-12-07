@@ -47,6 +47,8 @@ public class Torrent implements AlertListener {
     private final static Integer MIN_PREPARE_COUNT = 2;
     private final static Integer DEFAULT_PREPARE_COUNT = 5;
     private final static Integer SEQUENTIAL_CONCURRENT_PIECES_COUNT = 5;
+    // missing pieces kept at top priority ahead of a reader
+    private final static int READ_AHEAD_PIECES = 5;
 
     public enum State {UNKNOWN, RETRIEVING_META, STARTING, STREAMING}
 
@@ -54,6 +56,7 @@ public class Torrent implements AlertListener {
     private Integer lastPieceIndex;
     private Integer firstPieceIndex;
     private Integer selectedFileIndex = -1;
+    private long selectedFileOffset = 0;
     private Integer interestedPieceIndex = 0;
 
     private Double prepareProgress = 0d;
@@ -218,6 +221,8 @@ public class Torrent implements AlertListener {
             }
         }
         this.selectedFileIndex = selectedFileIndex;
+        // the file rarely starts on a piece boundary when the torrent has other files
+        this.selectedFileOffset = fileStorage.fileOffset(selectedFileIndex);
 
         Priority[] piecePriorities = torrentHandle.piecePriorities();
         int firstPieceIndexLocal = -1;
@@ -310,7 +315,10 @@ public class Torrent implements AlertListener {
         preparePieces = indices;
 
         hasPieces = new Boolean[lastPieceIndex - firstPieceIndex + 1];
-        Arrays.fill(hasPieces, false);
+        // pieces already on disk, e.g. from an earlier stream of this torrent, finish without an alert
+        for (int i = 0; i < hasPieces.length; i++) {
+            hasPieces[i] = torrentHandle.havePiece(firstPieceIndex + i);
+        }
 
         TorrentInfo torrentInfo = torrentHandle.torrentFile();
         TorrentStatus status = torrentHandle.status();
@@ -337,8 +345,40 @@ public class Torrent implements AlertListener {
             return false;
         }
 
-        int pieceIndex = (int) (bytes / torrentHandle.torrentFile().pieceLength());
-        return hasPieces[pieceIndex];
+        return hasPieces[pieceIndexOf(bytes)];
+    }
+
+    /**
+     * @return the index in {@code hasPieces} of the piece holding these bytes of the selected file, or -1 before
+     * the download started
+     */
+    int pieceIndexOf(long bytes) {
+        if (hasPieces == null) {
+            return -1;
+        }
+        int pieceIndex = (int) ((selectedFileOffset + bytes) / torrentHandle.torrentFile().pieceLength()) - firstPieceIndex;
+        return Math.max(0, Math.min(pieceIndex, hasPieces.length - 1));
+    }
+
+    /**
+     * Keeps the next pieces a reader at these bytes needs at top priority. Following the reader itself keeps the
+     * download going after a seek, whatever other range requests (the index at the end of the file) came between.
+     */
+    void prioritizeFrom(long bytes) {
+        int pieceIndex = pieceIndexOf(bytes);
+        if (pieceIndex < 0) {
+            return;
+        }
+        int pieces = READ_AHEAD_PIECES;
+        for (int i = pieceIndex; i < hasPieces.length && pieces > 0; i++) {
+            if (!hasPieces[i]) {
+                if (torrentHandle.piecePriority(i + firstPieceIndex) != Priority.TOP_PRIORITY) {
+                    torrentHandle.piecePriority(i + firstPieceIndex, Priority.TOP_PRIORITY);
+                    torrentHandle.setPieceDeadline(i + firstPieceIndex, 1000);
+                }
+                pieces--;
+            }
+        }
     }
 
     /**
@@ -353,7 +393,7 @@ public class Torrent implements AlertListener {
             return;
         }
 
-        int pieceIndex = (int) (bytes / torrentHandle.torrentFile().pieceLength());
+        int pieceIndex = pieceIndexOf(bytes);
         interestedPieceIndex = pieceIndex;
         if (!hasPieces[pieceIndex] && torrentHandle.piecePriority(pieceIndex + firstPieceIndex) != Priority.TOP_PRIORITY) {
             interestedPieceIndex = pieceIndex;
